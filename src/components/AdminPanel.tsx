@@ -11,12 +11,14 @@ import {
   Loader2,
   Megaphone,
   Plus,
+  RefreshCw,
   Rocket,
   Search,
   Server,
   Star,
   Trash2,
   Upload,
+  Zap,
 } from 'lucide-react';
 import type {
   AdConfig,
@@ -152,6 +154,27 @@ export function AdminPanel({
   const [lookupResults, setLookupResults] = useState<MetadataSearchResult[]>([]);
   const [apiInfo, setApiInfo] = useState<{ omdb: boolean; tmdb: boolean } | null>(null);
 
+  // Zero-Touch Auto Movie Uploader state
+  const [autoIngest, setAutoIngest] = useState<{
+    enabled: boolean;
+    intervalMinutes: number;
+    lastRunAt: number;
+    lastAddedCount: number;
+    totalAutoUploaded: number;
+    lastSourceSummary: string;
+    running: boolean;
+  }>({
+    enabled: true,
+    intervalMinutes: 15,
+    lastRunAt: 0,
+    lastAddedCount: 0,
+    totalAutoUploaded: 0,
+    lastSourceSummary: '',
+    running: false,
+  });
+  const [autoIngestBusy, setAutoIngestBusy] = useState(false);
+  const [autoIngestFeedback, setAutoIngestFeedback] = useState<string | null>(null);
+
   useEffect(() => {
     let active = true;
     fetch(apiUrl('/api/dub/status'))
@@ -167,10 +190,103 @@ export function AdminPanel({
       .catch(() => {
         // Ignore silent status check errors
       });
+    fetch(apiUrl('/api/catalog/auto-ingest'), { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            enabled?: boolean;
+            intervalMinutes?: number;
+            lastRunAt?: number;
+            lastAddedCount?: number;
+            totalAutoUploaded?: number;
+            lastSourceSummary?: string;
+            running?: boolean;
+          } | null
+        ) => {
+          if (active && data && typeof data.enabled === 'boolean') {
+            setAutoIngest({
+              enabled: data.enabled !== false,
+              intervalMinutes: Number(data.intervalMinutes) || 15,
+              lastRunAt: Number(data.lastRunAt) || 0,
+              lastAddedCount: Number(data.lastAddedCount) || 0,
+              totalAutoUploaded: Number(data.totalAutoUploaded) || 0,
+              lastSourceSummary: String(data.lastSourceSummary || ''),
+              running: Boolean(data.running),
+            });
+          }
+        }
+      )
+      .catch(() => {
+        // Ignore silent status check errors
+      });
     return () => {
       active = false;
     };
   }, []);
+
+  const handleUpdateAutoIngest = async (patch: {
+    enabled?: boolean;
+    intervalMinutes?: number;
+    triggerNow?: boolean;
+  }) => {
+    if (autoIngestBusy) return;
+    setAutoIngestBusy(true);
+    setAutoIngestFeedback(null);
+    try {
+      const res = await fetch(apiUrl('/api/catalog/auto-ingest'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        enabled?: boolean;
+        intervalMinutes?: number;
+        lastRunAt?: number;
+        lastAddedCount?: number;
+        totalAutoUploaded?: number;
+        lastSourceSummary?: string;
+        running?: boolean;
+        triggeredAdded?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not update auto-uploader settings.');
+      }
+      const nextEnabled = data.enabled !== false;
+      const nextInterval = Number(data.intervalMinutes) || 15;
+      setAutoIngest({
+        enabled: nextEnabled,
+        intervalMinutes: nextInterval,
+        lastRunAt: Number(data.lastRunAt) || 0,
+        lastAddedCount: Number(data.lastAddedCount) || 0,
+        totalAutoUploaded: Number(data.totalAutoUploaded) || 0,
+        lastSourceSummary: String(data.lastSourceSummary || ''),
+        running: Boolean(data.running),
+      });
+      if (patch.triggerNow) {
+        const added = Number(data.triggeredAdded ?? 0);
+        setAutoIngestFeedback(
+          added > 0
+            ? `Auto-uploaded ${added} new movies live across all devices!`
+            : 'Checked all upstream movie feeds — catalog is already up to date.'
+        );
+      } else {
+        setAutoIngestFeedback(
+          nextEnabled
+            ? `Auto-upload enabled (scans every ${nextInterval} min).`
+            : 'Auto-upload paused.'
+        );
+      }
+    } catch (err) {
+      setAutoIngestFeedback(
+        err instanceof Error ? err.message : 'Failed to update auto-upload settings.'
+      );
+    } finally {
+      setAutoIngestBusy(false);
+    }
+  };
 
   // Editor state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -1026,19 +1142,107 @@ export function AdminPanel({
         </button>
       </div>
 
-      {/* TAB 1: IMDb / Public API Importer */}
+      {/* TAB 2: IMDb / Public API Importer & Zero-Touch Auto-Uploader */}
       {section === 'importer' && (
-        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 sm:p-6 space-y-5">
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-white">
-              Import Movie or Series via IMDb ID / Title Search
-            </h2>
-            <p className="text-xs text-zinc-400 leading-relaxed">
-              Queries TVmaze (free IMDb lookup) and Internet Archive (public-domain movies &amp;
-              direct embeds) immediately, plus OMDb and TMDb automatically if `OMDB_API_KEY` or
-              `TMDB_API_KEY` is added in Settings &gt; Secrets.
-            </p>
-          </div>
+        <div className="space-y-6">
+          <section className="rounded-2xl border border-emerald-500/30 bg-emerald-950/15 p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Zap className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                  <h2 className="text-base font-semibold text-white">
+                    Zero-Touch Auto Movie Uploader
+                  </h2>
+                </div>
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  Automatically checks HDPlay4u, VegaMovies, FilmyFly, Internet Archive &amp;
+                  Dailymotion in the background and publishes new releases live without manual
+                  uploads.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                disabled={autoIngestBusy}
+                onClick={() => void handleUpdateAutoIngest({ enabled: !autoIngest.enabled })}
+                className={`inline-flex min-h-[40px] items-center justify-center rounded-xl px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  autoIngest.enabled
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                    : 'border border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                }`}
+              >
+                {autoIngest.enabled ? 'Auto-Upload: ON' : 'Auto-Upload: PAUSED'}
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-t border-emerald-500/20 pt-4">
+              <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
+                <label className="inline-flex items-center gap-2">
+                  <span className="text-zinc-400">Scan every</span>
+                  <select
+                    value={autoIngest.intervalMinutes}
+                    disabled={autoIngestBusy}
+                    onChange={(e) =>
+                      void handleUpdateAutoIngest({ intervalMinutes: Number(e.target.value) })
+                    }
+                    className="min-h-[36px] rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 text-xs text-white focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value={5}>5 min</option>
+                    <option value={15}>15 min</option>
+                    <option value={30}>30 min</option>
+                    <option value={60}>60 min</option>
+                  </select>
+                </label>
+                <span className="font-mono-tabular text-zinc-400">
+                  Total auto-added: <strong className="text-emerald-300">{autoIngest.totalAutoUploaded}</strong>
+                </span>
+                {autoIngest.lastRunAt > 0 && (
+                  <span className="font-mono-tabular text-zinc-400">
+                    Last scan: {new Date(autoIngest.lastRunAt).toLocaleTimeString()} (+
+                    {autoIngest.lastAddedCount})
+                  </span>
+                )}
+                {autoIngest.lastSourceSummary && (
+                  <span className="font-mono-tabular text-zinc-500">
+                    {autoIngest.lastSourceSummary}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={autoIngestBusy || autoIngest.running}
+                onClick={() => void handleUpdateAutoIngest({ triggerNow: true })}
+                className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-600/20 px-4 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${autoIngestBusy || autoIngest.running ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {autoIngestBusy || autoIngest.running ? 'Scanning Feeds...' : 'Scan & Upload Now'}
+                </span>
+              </button>
+            </div>
+
+            {autoIngestFeedback && (
+              <p className="text-xs text-emerald-300" role="status">
+                {autoIngestFeedback}
+              </p>
+            )}
+          </section>
+
+          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 sm:p-6 space-y-5">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-white">
+                Import Movie or Series via IMDb ID / Title Search
+              </h2>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Queries TVmaze (free IMDb lookup) and Internet Archive (public-domain movies &amp;
+                direct embeds) immediately, plus OMDb and TMDb automatically if `OMDB_API_KEY` or
+                `TMDB_API_KEY` is added in Settings &gt; Secrets.
+              </p>
+            </div>
 
           <form onSubmit={handleMetadataSearch} className="flex flex-col sm:flex-row gap-3">
             <div className="relative flex-1">
@@ -1123,7 +1327,8 @@ export function AdminPanel({
               ))}
             </div>
           )}
-        </section>
+          </section>
+        </div>
       )}
 
       {/* TAB 1: Upload / Add / Edit Movie Form */}

@@ -2780,9 +2780,15 @@ export default function App() {
 
     const customTopMovies = publishedVideos.filter(
       (v) =>
-        v.isCustom &&
+        (v.isCustom || v.id.startsWith('auto-')) &&
         !v.id.startsWith('yt-') &&
-        (v.category === 'Custom' || v.category === 'Hindi Dub' || v.category === 'Sci-Fi')
+        (v.category === 'Custom' ||
+          v.category === 'Hindi Dub' ||
+          v.category === 'Sci-Fi' ||
+          v.category === 'Series' ||
+          v.category === 'Animation' ||
+          v.category === 'Classic' ||
+          v.category === 'Documentary')
     );
     const allMoviePool = filterByHomeYear(
       mergeUniqueItems(
@@ -2796,7 +2802,14 @@ export default function App() {
           ...(ottShelves.southHindi ?? []),
           ...(ottShelves.bollywoodHits ?? []),
           ...publishedVideos.filter(
-            (v) => !v.id.startsWith('yt-') && (v.category === 'Hindi Dub' || v.category === 'Sci-Fi')
+            (v) =>
+              !v.id.startsWith('yt-') &&
+              (v.category === 'Hindi Dub' ||
+                v.category === 'Sci-Fi' ||
+                v.category === 'Series' ||
+                v.category === 'Animation' ||
+                v.category === 'Classic' ||
+                v.category === 'Documentary')
           ),
         ],
         liveMovies

@@ -4703,6 +4703,7 @@ async function startServer() {
     letter?: string;
     page?: number;
     rows?: number;
+    sort?: 'downloads+desc' | 'addeddate+desc';
   }): Promise<{
     items: Array<{
       id: string;
@@ -4784,7 +4785,8 @@ async function startServer() {
       letterClause = `title:${letter}*`;
     }
 
-    const cacheKey = `ia5:${collection}:${cat}:${letter}:${rows}:${page}:${cleanQ.toLowerCase()}`;
+    const sortParam = opts.sort === 'addeddate+desc' ? 'addeddate+desc' : 'downloads+desc';
+    const cacheKey = `ia6:${collection}:${cat}:${letter}:${sortParam}:${rows}:${page}:${cleanQ.toLowerCase()}`;
     const cached = archiveMoviesCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.payload as ReturnType<typeof fetchArchiveMoviesCatalog> extends Promise<infer T> ? T : never;
@@ -4795,7 +4797,6 @@ async function startServer() {
     if (cleanQ) parts.push(`(${cleanQ})`);
     const archiveQuery = parts.join(' AND ');
 
-    const sortParam = 'downloads+desc';
     const fetchRows = letter !== 'ALL' ? Math.min(48, Math.max(rows, 36)) : rows;
     const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(
       archiveQuery
@@ -9405,6 +9406,15 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
     updatedAt: number;
   }
 
+  interface SharedAutoIngestConfig {
+    enabled: boolean;
+    intervalMinutes: number;
+    lastRunAt: number;
+    lastAddedCount: number;
+    totalAutoUploaded: number;
+    lastSourceSummary?: string;
+  }
+
   interface SharedPersistedState {
     catalogRevision: number;
     sharedCatalog: SharedVideoRecord[];
@@ -9412,7 +9422,16 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
     appRelease: SharedAppRelease;
     adConfig: SharedAdConfig;
     domainConfig: SharedDomainConfig;
+    autoIngest: SharedAutoIngestConfig;
   }
+
+  const DEFAULT_AUTO_INGEST_CONFIG: SharedAutoIngestConfig = {
+    enabled: true,
+    intervalMinutes: 15,
+    lastRunAt: 0,
+    lastAddedCount: 0,
+    totalAutoUploaded: 0,
+  };
 
   const DEFAULT_DOMAIN_CONFIG: SharedDomainConfig = {
     updatedAt: Date.now(),
@@ -9562,18 +9581,40 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
     };
   }
 
+  function sanitizeAutoIngestSync(raw: unknown): SharedAutoIngestConfig {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ...DEFAULT_AUTO_INGEST_CONFIG };
+    }
+    const obj = raw as Record<string, unknown>;
+    const intervalRaw = Number(obj.intervalMinutes);
+    return {
+      enabled: obj.enabled !== false,
+      intervalMinutes: Number.isFinite(intervalRaw)
+        ? Math.min(180, Math.max(5, Math.round(intervalRaw)))
+        : DEFAULT_AUTO_INGEST_CONFIG.intervalMinutes,
+      lastRunAt: Number(obj.lastRunAt) || 0,
+      lastAddedCount: Math.max(0, Math.trunc(Number(obj.lastAddedCount) || 0)),
+      totalAutoUploaded: Math.max(0, Math.trunc(Number(obj.totalAutoUploaded) || 0)),
+      lastSourceSummary:
+        typeof obj.lastSourceSummary === 'string'
+          ? obj.lastSourceSummary.slice(0, 220)
+          : undefined,
+    };
+  }
+
   function loadSharedState(): SharedPersistedState {
     try {
       if (fs.existsSync(SHARED_STATE_PATH)) {
         const raw = JSON.parse(fs.readFileSync(SHARED_STATE_PATH, 'utf8')) as Partial<SharedPersistedState>;
         return {
           catalogRevision: Number.isFinite(raw.catalogRevision) ? Number(raw.catalogRevision) : 1,
-          sharedCatalog: Array.isArray(raw.sharedCatalog) ? raw.sharedCatalog.slice(0, 250) : [],
+          sharedCatalog: Array.isArray(raw.sharedCatalog) ? raw.sharedCatalog.slice(0, 1200) : [],
           deletedSharedIds: Array.isArray(raw.deletedSharedIds)
-            ? raw.deletedSharedIds.filter((x): x is string => typeof x === 'string').slice(-200)
+            ? raw.deletedSharedIds.filter((x): x is string => typeof x === 'string').slice(-400)
             : [],
           adConfig: sanitizeAdConfigSync(raw.adConfig),
           domainConfig: sanitizeDomainConfigSync(raw.domainConfig),
+          autoIngest: sanitizeAutoIngestSync(raw.autoIngest),
           appRelease:
             raw.appRelease &&
             typeof raw.appRelease.version === 'string' &&
@@ -9660,6 +9701,7 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
       appRelease: DEFAULT_APP_RELEASE,
       adConfig: { ...DEFAULT_AD_CONFIG },
       domainConfig: { ...DEFAULT_DOMAIN_CONFIG },
+      autoIngest: { ...DEFAULT_AUTO_INGEST_CONFIG },
     };
   }
 
@@ -9929,6 +9971,7 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
       appRelease: sharedState.appRelease,
       adConfig: sharedState.adConfig,
       domainConfig: sharedState.domainConfig,
+      autoIngest: sharedState.autoIngest,
     });
   });
 
@@ -9954,8 +9997,8 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
       } else {
         sharedState.sharedCatalog.unshift(clean);
       }
-      if (sharedState.sharedCatalog.length > 250) {
-        sharedState.sharedCatalog.length = 250;
+      if (sharedState.sharedCatalog.length > 1200) {
+        sharedState.sharedCatalog.length = 1200;
       }
       sharedState.deletedSharedIds = sharedState.deletedSharedIds.filter((id) => id !== clean.id);
       sharedState.catalogRevision += 1;
@@ -10000,7 +10043,7 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
     sharedState.sharedCatalog = [
       ...sanitizedList,
       ...sharedState.sharedCatalog.filter((v) => !addedIds.has(v.id)),
-    ].slice(0, 250);
+    ].slice(0, 1200);
     sharedState.deletedSharedIds = sharedState.deletedSharedIds.filter((id) => !addedIds.has(id));
     sharedState.catalogRevision += 1;
     saveSharedState();
@@ -10029,7 +10072,7 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
     sharedState.sharedCatalog = sharedState.sharedCatalog.filter((v) => v.id !== id);
     if (!sharedState.deletedSharedIds.includes(id)) {
       sharedState.deletedSharedIds.push(id);
-      if (sharedState.deletedSharedIds.length > 200) {
+      if (sharedState.deletedSharedIds.length > 400) {
         sharedState.deletedSharedIds.shift();
       }
     }
@@ -10043,6 +10086,254 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
     });
 
     res.json({ ok: true, id, catalogRevision: sharedState.catalogRevision });
+  });
+
+  // Zero-Touch Autonomous Movie Auto-Ingest Engine (scans & publishes new movies automatically without manual action)
+  let autoIngestInflight: Promise<{ added: number; totalCatalog: number; summary: string }> | null = null;
+  let autoIngestTimer: ReturnType<typeof setInterval> | null = null;
+
+  async function fetchRecentDailymotionMovies(): Promise<Array<Record<string, unknown>>> {
+    try {
+      const dmUrl =
+        'https://api.dailymotion.com/videos?search=full+hindi+movie&fields=id,title,duration,thumbnail_360_url,allow_embed&sort=recent&limit=12&page=1';
+      const dmRes = await fetch(dmUrl, { signal: AbortSignal.timeout(7000) });
+      if (!dmRes.ok) return [];
+      const data = (await dmRes.json()) as {
+        list?: Array<{
+          id?: string;
+          title?: string;
+          duration?: number;
+          thumbnail_360_url?: string;
+          allow_embed?: boolean;
+        }>;
+      };
+      return (data.list ?? [])
+        .filter(
+          (d) =>
+            typeof d.id === 'string' &&
+            typeof d.title === 'string' &&
+            d.allow_embed !== false &&
+            (d.duration ?? 0) >= 1200 &&
+            !BLOCKED_ADULT_RE.test(d.title)
+        )
+        .map((d) => {
+          const id = d.id!;
+          const title = sanitizeExternalTitle(d.title!);
+          return {
+            id: `dm-${id}`,
+            title,
+            year: '2026',
+            category: 'Hindi Dub',
+            duration: formatClockDuration(d.duration ?? 0),
+            channel: 'CinePulse Auto Cinema',
+            servers: [
+              {
+                id: `srv-dm-hls-${id}`,
+                label: 'Direct Stream · Auto HD',
+                embedUrl: `/api/stream/dm-hls/${encodeURIComponent(id)}.m3u8`,
+                sourceUrl: `https://www.dailymotion.com/video/${encodeURIComponent(id)}`,
+                sourceHost: 'openframe-direct',
+                kind: 'video',
+                quality: 'HD',
+              },
+            ],
+            downloads: [],
+            posterUrl: d.thumbnail_360_url || undefined,
+            fallbackGradient: 'from-rose-950/60 via-zinc-900 to-zinc-950',
+            description: `${title} — Auto-uploaded latest stream.`,
+            addedAt: new Date().toISOString().slice(0, 10),
+            published: true,
+          };
+        });
+    } catch {
+      return [];
+    }
+  }
+
+  async function runAutoMovieIngestCycle(
+    forceRefresh = false
+  ): Promise<{ added: number; totalCatalog: number; summary: string }> {
+    if (autoIngestInflight) return autoIngestInflight;
+
+    autoIngestInflight = (async () => {
+      if (forceRefresh) {
+        hdPlayCache.clear();
+        vegaCatalogCache.clear();
+        filmyFlyMasterCache = null;
+      }
+
+      const [hpRes, hpNetRes, vgRes, ffRes, iaRes, dmList] = await Promise.allSettled([
+        fetchHdPlay4uCatalog({ cat: 'all', page: 1 }),
+        fetchHdPlay4uCatalog({ cat: 'netflix', page: 1 }),
+        fetchVegaMoviesCatalog({ cat: 'all', page: 1 }),
+        fetchFilmyFlyCatalog({ cat: 'all', page: 1 }),
+        fetchArchiveMoviesCatalog({ collection: 'all', page: 1, rows: 16, sort: 'addeddate+desc' }),
+        fetchRecentDailymotionMovies(),
+      ]);
+
+      const hpItems = hpRes.status === 'fulfilled' ? hpRes.value.items : [];
+      const hpNetItems = hpNetRes.status === 'fulfilled' ? hpNetRes.value.items : [];
+      const vgItems = vgRes.status === 'fulfilled' ? vgRes.value.items : [];
+      const ffItems = ffRes.status === 'fulfilled' ? ffRes.value.items : [];
+      const iaItems = iaRes.status === 'fulfilled' ? iaRes.value.items : [];
+      const dmItems = dmList.status === 'fulfilled' ? dmList.value : [];
+
+      const existingIds = new Set(sharedState.sharedCatalog.map((v) => v.id));
+      const deletedSet = new Set(sharedState.deletedSharedIds);
+      const existingTitles = new Set(
+        sharedState.sharedCatalog.map((v) =>
+          v.title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim()
+        )
+      );
+
+      // Interleave latest arrivals across all live sources so every cycle brings fresh variety
+      const combinedPool: unknown[] = [];
+      const buckets = [hpItems, vgItems, ffItems, hpNetItems, iaItems, dmItems];
+      const maxLen = Math.max(0, ...buckets.map((b) => b.length));
+      for (let i = 0; i < maxLen; i++) {
+        for (const bucket of buckets) {
+          if (bucket[i]) combinedPool.push(bucket[i]);
+        }
+      }
+
+      const today = new Date().toISOString().slice(0, 10);
+      const newlyAdded: SharedVideoRecord[] = [];
+      const maxPerCycle = 24;
+
+      for (const raw of combinedPool) {
+        if (newlyAdded.length >= maxPerCycle) break;
+        const candidate = raw as { id?: string; title?: string };
+        const rawId = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+        if (!rawId || existingIds.has(rawId) || deletedSet.has(rawId)) continue;
+        const normTitle = (candidate.title || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim();
+        if (!normTitle || existingTitles.has(normTitle)) continue;
+
+        const clean = await sanitizeSharedVideoItem({
+          ...(raw as Record<string, unknown>),
+          addedAt: today,
+          published: true,
+        });
+        if (!clean || existingIds.has(clean.id) || deletedSet.has(clean.id)) continue;
+
+        existingIds.add(clean.id);
+        existingTitles.add(normTitle);
+        newlyAdded.push(clean);
+      }
+
+      const summary = `HDPlay(${hpItems.length + hpNetItems.length}) · Vega(${vgItems.length}) · FilmyFly(${ffItems.length}) · Archive(${iaItems.length}) · Stream(${dmItems.length})`;
+      sharedState.autoIngest.lastRunAt = Date.now();
+      sharedState.autoIngest.lastAddedCount = newlyAdded.length;
+      sharedState.autoIngest.lastSourceSummary = summary;
+
+      if (newlyAdded.length > 0) {
+        sharedState.sharedCatalog = [...newlyAdded, ...sharedState.sharedCatalog].slice(0, 1200);
+        sharedState.catalogRevision += 1;
+        sharedState.autoIngest.totalAutoUploaded += newlyAdded.length;
+        ottShelvesCache.clear();
+        catalogStatsCache = null;
+
+        // Prewarm top newly uploaded streams in background for instant zero-lag playback
+        for (const item of newlyAdded.slice(0, 4)) {
+          const primaryUrl = item.servers[0]?.embedUrl || item.servers[0]?.sourceUrl || '';
+          if (primaryUrl.startsWith('/api/vegamovies/stream')) {
+            const pMatch = primaryUrl.match(/[?&]path=([^&]+)/i);
+            if (pMatch?.[1]) {
+              void resolveVegaFastStreamUrl(normalizeVegaPath(decodeURIComponent(pMatch[1])), 0).catch(() => {});
+            }
+          } else if (primaryUrl.startsWith('/api/filmyfly/stream')) {
+            const idMatch = primaryUrl.match(/[?&]id=([^&]+)/i);
+            if (idMatch?.[1]) {
+              void resolveFilmyFlyFastStreamUrl(decodeURIComponent(idMatch[1]), 0).catch(() => {});
+            }
+          } else if (primaryUrl.startsWith('/api/stream/dm-hls/')) {
+            const dmId = primaryUrl.split('/').pop()?.replace(/\.m3u8$/i, '') ?? '';
+            if (dmId) void fetchDailymotionHlsUrl(dmId).catch(() => {});
+          }
+        }
+
+        broadcastSocial({
+          type: 'catalog:bulk',
+          items: newlyAdded,
+          catalogRevision: sharedState.catalogRevision,
+        });
+      }
+
+      saveSharedState();
+      return {
+        added: newlyAdded.length,
+        totalCatalog: sharedState.sharedCatalog.length,
+        summary,
+      };
+    })().finally(() => {
+      autoIngestInflight = null;
+    });
+
+    return autoIngestInflight;
+  }
+
+  function rescheduleAutoIngestTimer(): void {
+    if (autoIngestTimer) {
+      clearInterval(autoIngestTimer);
+      autoIngestTimer = null;
+    }
+    if (!sharedState.autoIngest.enabled) return;
+    const ms = Math.max(5, sharedState.autoIngest.intervalMinutes || 15) * 60 * 1000;
+    autoIngestTimer = setInterval(() => {
+      void runAutoMovieIngestCycle(true).catch(() => {});
+    }, ms);
+  }
+
+  app.get('/api/catalog/auto-ingest', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const intervalMs = Math.max(5, sharedState.autoIngest.intervalMinutes || 15) * 60 * 1000;
+    res.json({
+      ...sharedState.autoIngest,
+      catalogCount: sharedState.sharedCatalog.length,
+      running: Boolean(autoIngestInflight),
+      nextRunAt:
+        sharedState.autoIngest.enabled && sharedState.autoIngest.lastRunAt > 0
+          ? sharedState.autoIngest.lastRunAt + intervalMs
+          : null,
+    });
+  });
+
+  app.post('/api/catalog/auto-ingest', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      enabled?: boolean;
+      intervalMinutes?: number;
+      triggerNow?: boolean;
+    };
+    if (typeof body.enabled === 'boolean') {
+      sharedState.autoIngest.enabled = body.enabled;
+    }
+    if (typeof body.intervalMinutes === 'number' && Number.isFinite(body.intervalMinutes)) {
+      sharedState.autoIngest.intervalMinutes = Math.min(180, Math.max(5, Math.round(body.intervalMinutes)));
+    }
+    saveSharedState();
+    rescheduleAutoIngestTimer();
+
+    if (body.triggerNow) {
+      const result = await runAutoMovieIngestCycle(true);
+      res.json({
+        ok: true,
+        ...sharedState.autoIngest,
+        catalogCount: sharedState.sharedCatalog.length,
+        triggeredAdded: result.added,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      ...sharedState.autoIngest,
+      catalogCount: sharedState.sharedCatalog.length,
+    });
   });
 
   // Get & Update Admin Ads Manager Configuration (OFF by default until admin enables)
@@ -12315,7 +12606,8 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
-    // Pre-warm A–Z movie master indexes (FilmyFly + HDPlay4u + VegaMovies) in background for instant browse & fast stream
+    // Pre-warm A–Z movie master indexes & start zero-touch automatic movie uploader
+    rescheduleAutoIngestTimer();
     setTimeout(() => {
       void Promise.allSettled([
         getFilmyFlyMasterIndex(),
@@ -12323,6 +12615,11 @@ Do NOT invent lines that are not spoken. Return strictly JSON matching the schem
         getVegaMasterIndex(),
       ]);
     }, 1500);
+    setTimeout(() => {
+      if (sharedState.autoIngest.enabled) {
+        void runAutoMovieIngestCycle(false).catch(() => {});
+      }
+    }, 4000);
   });
 }
 
